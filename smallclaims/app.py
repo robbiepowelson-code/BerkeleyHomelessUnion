@@ -900,29 +900,6 @@ def _parse_date(raw) -> str:
 
 # ─── Oakland intake → case dict ───────────────────────────────────────────────
 
-_CLAIM_REASON_TMPL = (
-    "On {date}, the City of Oakland Department of Public Works conducted an encampment "
-    "sweep at {location}, Oakland, CA. City employees seized and destroyed Plaintiff's "
-    "personal property without adequate notice, without providing an opportunity to retrieve "
-    "belongings, and without following the City's bag-and-tag policy. Plaintiff's property "
-    "included clothing, sleeping equipment, tools, and personal documents. The City's actions "
-    "violated the Fourth Amendment, Article I § 13 of the California Constitution, and the "
-    "City's own policies."
-)
-
-_DECL_TMPL = (
-    "I am the plaintiff in this action. On {date}, the City of Oakland Department of Public "
-    "Works conducted an encampment sweep at {location}, Oakland, CA. Without adequate notice "
-    "and without providing me an opportunity to retrieve my belongings, City employees seized "
-    "and destroyed my personal property. My property included clothing, sleeping equipment, "
-    "tools, and personal documents. At no time did City employees tag or store my property "
-    "for later retrieval as required by the City's bag-and-tag policy. I have been unable to "
-    "replace most of these items and have suffered ongoing hardship as a result. "
-    "I declare under penalty of perjury under the laws of the State of California that the "
-    "foregoing is true and correct."
-)
-
-
 def intake_row_to_case(row: pd.Series, defaults: dict) -> dict:
     def g(col, fallback=""):
         v = row.get(col, fallback)
@@ -930,20 +907,9 @@ def intake_row_to_case(row: pd.Series, defaults: dict) -> dict:
 
     addr = _parse_address(g("Address"))
     inc_date = _parse_date(g("Date of Injury"))
-    location = g("Location of Injury")
-
-    reason = defaults.get("claim_reason") or _CLAIM_REASON_TMPL.format(
-        date=inc_date or "the date of the sweep",
-        location=location or "the encampment",
-    )
-    decl = defaults.get("declaration") or _DECL_TMPL.format(
-        date=inc_date or "the date of the sweep",
-        location=location or "the encampment",
-    )
-    damages = defaults.get("damages_calculation") or (
-        f"Property destroyed at encampment sweep at {location}. "
-        f"Total estimated damages: ${defaults.get('claim_amount', '10000')}."
-    )
+    reason = defaults.get("claim_reason", "").strip()
+    decl = defaults.get("declaration", "").strip() or reason
+    damages = defaults.get("damages_calculation", "").strip()
 
     # Phone: take first number if multiple listed
     phone_raw = g("Phone Number")
@@ -3590,24 +3556,24 @@ with tab_sheet:
             with e4:
                 b_total_expenses = st.text_input("Total Expenses ($)", placeholder="300")
 
-            st.markdown("**Claim Narrative** (optional — leave blank for auto-generated text)")
+            st.markdown("**Claim Narrative**")
             b_claim_reason = st.text_area(
-                "Claim reason template",
-                placeholder=(
-                    "Leave blank to auto-generate: 'On [date], City of Oakland DPW "
-                    "swept [location]…'  — incident date and location are filled "
-                    "from each client's row."
-                ),
+                "Claim reason template *",
+                placeholder="Enter only facts that are accurate for every client in this batch.",
                 height=80,
             )
+            st.caption("The same narrative is used for every client. Review and correct each packet before filing.")
             b_declaration = st.text_area(
-                "Declaration template",
-                placeholder="Leave blank to auto-generate a first-person declaration.",
+                "Declaration template (optional)",
+                placeholder="Leave blank to use the claim narrative.",
                 height=80,
             )
 
+            if not b_claim_reason.strip():
+                st.warning("Enter a claim narrative before generating the batch.")
             run_batch = st.button(
-                "Generate All Forms", type="primary", use_container_width=True
+                "Generate All Forms", type="primary", use_container_width=True,
+                disabled=not b_claim_reason.strip(),
             )
 
         if run_batch:

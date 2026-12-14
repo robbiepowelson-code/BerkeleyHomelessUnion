@@ -48,7 +48,10 @@ class BatchImportTests(unittest.TestCase):
                     app = AppTest.from_file(str(ROOT / "smallclaims" / "app.py"), default_timeout=90).run()
                     self.assertFalse(app.exception)
                     if format_name == "oakland":
+                        self.assertTrue(next(button for button in app.button if button.label == "Generate All Forms").disabled)
                         next(field for field in app.text_input if field.label == "Govt Claim Filed with City Clerk *").set_value("02/01/2026")
+                        next(field for field in app.text_area if field.label == "Claim reason template *").set_value("Property was damaged.")
+                        app.run()
                     next(button for button in app.button if button.label == "Generate All Forms").click().run(timeout=90)
                     self.assertFalse(app.exception)
                     self.assertTrue(any("Generated forms for" in message.value for message in app.success))
