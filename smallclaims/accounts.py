@@ -41,7 +41,7 @@ def load_users() -> dict:
     try:
         with open(USERS_FILE) as f:
             return json.load(f)
-    except Exception:
+    except FileNotFoundError:
         return {}
 
 
@@ -77,3 +77,20 @@ def verify_login(users: dict, username: str, password: str) -> bool:
         return False
     _, digest = hash_password(password, u.get("salt", ""))
     return hmac.compare_digest(digest, u.get("hash", ""))
+
+
+if __name__ == "__main__":
+    import argparse
+    import getpass
+
+    parser = argparse.ArgumentParser(description="Create an officer account from a trusted terminal.")
+    parser.add_argument("username")
+    parser.add_argument("--org", default="berkeley")
+    args = parser.parse_args()
+    password = getpass.getpass("Password: ")
+    if password != getpass.getpass("Confirm password: "):
+        raise SystemExit("Passwords do not match.")
+    error = add_user(load_users(), args.username, password, org=args.org)
+    if error:
+        raise SystemExit(error)
+    print("Officer account created.")

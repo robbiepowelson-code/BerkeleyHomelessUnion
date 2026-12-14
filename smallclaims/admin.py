@@ -7,10 +7,10 @@ deadlines, and export data.
 
 Run:  streamlit run admin.py
 
-Access: officer accounts (username + password). The first time the tracker
-runs it asks you to create the admin account; signed-in officers can add
-or remove accounts from the sidebar. Credentials are stored hashed
-(PBKDF2) in admin_users.json — keep that file out of version control.
+Access: officer accounts (username + password). Create the first account
+from a trusted terminal with `python smallclaims/accounts.py USERNAME`.
+Signed-in officers can add or remove accounts from the sidebar. Credentials
+are stored hashed (PBKDF2) in admin_users.json — keep it out of version control.
 """
 
 import hashlib
@@ -249,28 +249,15 @@ _users = _load_users()
 _org_users = [u for u in sorted(_users) if _user_org(_users, u) == _ACTIVE_ORG]
 
 if not _org_users:
-    # First run: create the admin account before anything is shown.
     st.title(f"📋 {_ACTIVE_ORG_LABEL} — Officer Case Tracker Setup")
-    st.caption(
-        "No officer accounts exist yet for this union. Create the admin account to lock "
-        "this tracker. You can add more officer accounts later from the "
-        "sidebar."
-    )
-    with st.form("bhu_create_admin"):
-        nu = st.text_input("Admin username")
-        np1 = st.text_input("Password (min 8 characters)", type="password")
-        np2 = st.text_input("Confirm password", type="password")
-        if st.form_submit_button("Create admin account", type="primary"):
-            if np1 != np2:
-                st.error("Passwords don't match.")
-            else:
-                err = _add_user(_users, nu, np1, org=_ACTIVE_ORG)
-                if err:
-                    st.error(err)
-                else:
-                    st.session_state["bhu_user"] = nu.strip().lower()
-                    st.rerun()
+    st.warning("No officer account is configured. Contact the site administrator.")
     st.stop()
+
+if st.session_state.get("bhu_user") and (
+    st.session_state["bhu_user"] not in _users
+    or _user_org(_users, st.session_state["bhu_user"]) != _ACTIVE_ORG
+):
+    st.session_state.pop("bhu_user")
 
 if not st.session_state.get("bhu_user"):
     st.title(f"📋 {_ACTIVE_ORG_LABEL} — Officer Case Tracker")

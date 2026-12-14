@@ -98,6 +98,8 @@ _ADMIN_COOKIE_NAME = "bhu_admin_session"
 _ADMIN_COOKIE_DAYS = 30
 _CLAIMANT_COOKIE_NAME = "bhu_claimant_case"
 _SUMMARY_WORD_LIMIT = 200
+if st.session_state.pop("bhu_clear_on_signout", False):
+    st.session_state.clear()
 _cookie_manager = CookieManager(key="bhu_admin_cookie")
 
 
@@ -1077,10 +1079,7 @@ st.markdown(
 
 # ─── Officer sign-in (top right) & data portal ────────────────────────────────
 
-from accounts import (
-    add_user as _acct_add, load_users as _acct_load, verify_login as _acct_verify,
-    user_org as _acct_org,
-)
+from accounts import load_users as _acct_load, verify_login as _acct_verify, user_org as _acct_org
 
 
 _MEDIA_TRACKER_URL = os.environ.get(
@@ -1460,6 +1459,8 @@ def _remember_claimant_case(case_id: str) -> None:
 
 
 def _restore_claimant_case_from_cookie() -> None:
+    if not st.session_state.get("bhu_admin_user"):
+        return
     # Only auto-restore when intake fields are still empty on this session.
     if st.session_state.get("manual_resume_case"):
         return
@@ -1487,6 +1488,8 @@ def _dashboard_requested() -> bool:
 
 
 def _find_resume_case(identifier: str) -> dict | None:
+    if not st.session_state.get("bhu_admin_user"):
+        return None
     token = str(identifier or "").strip()
     if not token:
         return None
@@ -1981,6 +1984,12 @@ def _render_admin_portal(user: str) -> None:
 
 
 _pop = st.popover if hasattr(st, "popover") else (lambda label, **_k: st.expander(label))
+_current_user = st.session_state.get("bhu_admin_user")
+if _current_user:
+    _users = _acct_load()
+    if _current_user not in _users or _acct_org(_users, _current_user) != _ACTIVE_ORG:
+        st.session_state["bhu_clear_on_signout"] = True
+        st.rerun()
 _restore_admin_session_from_cookie()
 _restore_claimant_case_from_cookie()
 if st.session_state.get("bhu_admin_user") and _dashboard_requested():
@@ -2013,30 +2022,15 @@ with _title_r:
         )
         with _pop(f"👤 {_signed_in}", use_container_width=True):
             if st.button("Sign out", use_container_width=True, key="portal_signout"):
-                st.session_state.pop("bhu_admin_user", None)
-                st.session_state.pop("bhu_view_mode", None)
                 _forget_admin_session()
+                st.session_state["bhu_clear_on_signout"] = True
                 st.rerun()
     else:
         with _pop("🔐 Sign In", use_container_width=True):
             _users = _acct_load()
             _org_users = [u for u in sorted(_users) if _acct_org(_users, u) == _ACTIVE_ORG]
             if not _org_users:
-                st.caption("No officer accounts yet for this union — create the admin account:")
-                nu = st.text_input("Admin username", key="portal_new_user")
-                np1 = st.text_input("Password (min 8 chars)", type="password", key="portal_new_pw1")
-                np2 = st.text_input("Confirm password", type="password", key="portal_new_pw2")
-                if st.button("Create admin account", key="portal_create", use_container_width=True):
-                    if np1 != np2:
-                        st.error("Passwords don't match.")
-                    else:
-                        err = _acct_add(_users, nu, np1, org=_ACTIVE_ORG)
-                        if err:
-                            st.error(err)
-                        else:
-                            st.session_state["bhu_admin_user"] = nu.strip().lower()
-                            _remember_admin_session(nu)
-                            st.rerun()
+                st.caption("No officer account is configured. Contact the site administrator.")
             else:
                 lu = st.text_input("Username", key="portal_login_user")
                 lp = st.text_input("Password", type="password", key="portal_login_pw")
@@ -2062,28 +2056,21 @@ with top_save_l:
     )
 with top_save_r:
     with _save_pop("Save where you left off", use_container_width=True):
-        saved_records = _load_case_records()
-        if not saved_records:
-            st.caption("No saved claimants yet. Save progress first.")
-        elif st.session_state.get("bhu_admin_user"):
-            saved_case = st.selectbox(
-                "Search captured claimants",
-                saved_records,
-                format_func=_resume_case_label,
-                key="resume_case_select",
-            )
-            assert saved_case is not None
-            if st.button("Load selected claimant", key="resume_case_apply", use_container_width=True):
-                _apply_resume_case(saved_case)
-                st.success(f"Loaded {_resume_case_label(saved_case)}.")
-                st.rerun()
+        if not st.session_state.get("bhu_admin_user"):
+            st.caption("For privacy, ask a signed-in officer to retrieve a saved case.")
         else:
-            resume_code = st.text_input("Identifier code", key="resume_case_code")
-            if st.button("Load saved case", key="resume_case_apply", use_container_width=True):
-                saved_case = _find_resume_case(resume_code)
-                if not saved_case:
-                    st.error("No saved case matched that identifier code.")
-                else:
+            saved_records = _load_case_records()
+            if not saved_records:
+                st.caption("No saved claimants yet. Save progress first.")
+            else:
+                saved_case = st.selectbox(
+                    "Search captured claimants",
+                    saved_records,
+                    format_func=_resume_case_label,
+                    key="resume_case_select",
+                )
+                assert saved_case is not None
+                if st.button("Load selected claimant", key="resume_case_apply", use_container_width=True):
                     _apply_resume_case(saved_case)
                     st.success(f"Loaded {_resume_case_label(saved_case)}.")
                     st.rerun()
@@ -2844,29 +2831,30 @@ with tab_manual:
         any(dd.get("name") for dd in manual_case.get("additional_defendants") or []),
     ])
 
-    # Keep claimant progress durable across refreshes/deploys.
+    save_error = None
     if _manual_has_content:
         try:
             _save_manual_case(manual_case)
             _remember_claimant_case(manual_case["internal_case_number"])
-        except Exception:
-            pass
+        except Exception as exc:
+            save_error = str(exc)
 
     # ── Handle submission / save-progress ──────────────────────────────────
     if submitted or save_progress:
         case = manual_case
-        if _manual_has_content:
+        if save_error:
+            st.error(f"Could not save this draft: {save_error}")
+        elif _manual_has_content:
             st.info(
                 f"Draft case number: **{case['internal_case_number']}** — "
                 "the current intake was saved automatically."
             )
 
         if save_progress and not submitted:
-            st.success(
-                "Progress saved. Come back anytime — re-saving on the same "
-                "record updates the same file — and officers can review and "
-                "correct everything in the case tracker."
-            )
+            if not _manual_has_content:
+                st.warning("Enter case information before saving.")
+            elif not save_error:
+                st.success("Progress saved. Ask a signed-in officer to retrieve or update it.")
         else:
             try:
                 pdfs, gen_warnings = _generate_pdfs(case_for_forms)
