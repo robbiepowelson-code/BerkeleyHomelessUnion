@@ -3645,7 +3645,9 @@ with tab_sheet:
                         _capture_case_record(case, org=_ACTIVE_ORG)
                     except Exception:
                         pass  # capture failure shouldn't block form generation
-                    pdfs = _generate_pdfs(case)
+                    pdfs, warnings = _generate_pdfs(case)
+                    for warning in warnings:
+                        st.warning(f"{pname}: {warning}")
                     results.append((pname, pdfs, None))
                 except ValueError as e:
                     results.append((pname, None, str(e)))
@@ -3697,7 +3699,9 @@ with tab_sheet:
                         _capture_case_record(case, org=_ACTIVE_ORG)
                     except Exception:
                         pass  # capture failure shouldn't block form generation
-                    pdfs = _generate_pdfs(case)
+                    pdfs, warnings = _generate_pdfs(case)
+                    for warning in warnings:
+                        st.warning(f"{pname}: {warning}")
                     results.append((pname, pdfs, None))
                 except ValueError as e:
                     results.append((pname, None, str(e)))

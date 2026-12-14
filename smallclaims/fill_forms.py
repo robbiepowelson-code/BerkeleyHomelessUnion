@@ -71,8 +71,7 @@ def _flatten_pdf(path: str, scale: float = 2.0) -> None:
                 pix = page.get_pixmap(matrix=mat)
                 png = pix.tobytes("png")
                 img = ImageReader(_io.BytesIO(png))
-                # Use pixel dimensions for page size so the image fills the page
-                w, h = pix.width, pix.height
+                w, h = page.rect.width, page.rect.height
                 c.setPageSize((w, h))
                 c.drawImage(img, 0, 0, width=w, height=h)
                 c.showPage()
@@ -88,8 +87,8 @@ def _flatten_pdf(path: str, scale: float = 2.0) -> None:
             new = fitz.open()
             for page in doc:
                 pix = page.get_pixmap(matrix=mat)
-                img_pdf = fitz.open("pdf", pix.tobytes("pdf"))
-                new.insert_pdf(img_pdf)
+                new_page = new.new_page(width=page.rect.width, height=page.rect.height)
+                new_page.insert_image(new_page.rect, stream=pix.tobytes("png"))
             tmp = path + ".flattmp"
             new.save(tmp)
             new.close()
@@ -543,10 +542,6 @@ def fill_sc100(case, template_path, output_path, field_meta_path):
     }
 
     _write_pdf(template_path, output_path, values)
-    try:
-        _flatten_pdf(output_path)
-    except Exception:
-        pass
     _safe_print(f"  ✓ SC-100  → {output_path}")
 
 
@@ -635,10 +630,6 @@ def fill_fw001(case, template_path, output_path, field_meta_path):
     }
 
     _write_pdf(template_path, output_path, values)
-    try:
-        _flatten_pdf(output_path)
-    except Exception:
-        pass
     _safe_print(f"  ✓ FW-001  → {output_path}")
 
 
