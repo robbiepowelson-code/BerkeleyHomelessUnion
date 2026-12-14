@@ -34,7 +34,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 from fill_forms import (  # noqa: E402
     fill_sc100, fill_fw001, fill_fw003, fill_sc112a, fill_sc150,
-    fill_sc107, fill_sc100a_for_party,
+    fill_sc107, fill_sc100a_for_party, has_postponement, validate_case, sc100_review_warnings,
 )
 from storage import (  # noqa: E402
     case_dirs as _case_dirs,
@@ -92,7 +92,11 @@ def generate_packet(case: dict):
     Returns ({label: pdf_bytes}, [error strings]). Forms that fail are
     skipped and reported rather than aborting the whole packet.
     """
-    pdfs, errors = {}, []
+    try:
+        validate_case(case)
+    except ValueError as exc:
+        return {}, [str(exc)]
+    pdfs, errors = {}, sc100_review_warnings(case)
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         jobs = [
@@ -100,8 +104,9 @@ def generate_packet(case: dict):
             ("FW-001",  lambda o: fill_fw001(case, str(_TPL / "fw001.pdf"), o, _META_FW001)),
             ("FW-003",  lambda o: fill_fw003(case, str(_TPL / "fw003.pdf"), o)),
             ("SC-112A", lambda o: fill_sc112a(case, str(_TPL / "sc112a.pdf"), o)),
-            ("SC-150",  lambda o: fill_sc150(case, str(_TPL / "sc150.pdf"), o)),
         ]
+        if has_postponement(case):
+            jobs.append(("SC-150", lambda o: fill_sc150(case, str(_TPL / "sc150.pdf"), o)))
         sub = case.get("subpoena") or {}
         if any(r for r in (sub.get("requests") or []) if r) or (sub.get("to") or "").strip():
             jobs.append(("SC-107", lambda o: fill_sc107(case, str(_TPL / "sc107.pdf"), o)))

@@ -16,6 +16,7 @@ import os
 import re
 import argparse
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 try:
@@ -125,10 +126,7 @@ def _court_info(case: dict) -> str:
 
 
 def _venue_zip(case: dict) -> str:
-    defendant = case.get("defendant") or {}
-    if str(defendant.get("zip") or "").strip():
-        return str(defendant.get("zip")).strip()
-    return case.get("court", _DEFAULT_COURT).get("zip", _DEFAULT_COURT["zip"])
+    return str((case.get("claim") or {}).get("venue_zip") or "").strip()
 
 
 DEFENDANT_DEFAULTS = {
@@ -226,18 +224,8 @@ def validate_case(case):
     """Raise ValueError with clear message if required fields are missing."""
     errors = []
 
-    def _is_public_entity(defendant: dict) -> bool:
-        name = str((defendant or {}).get("name") or "").strip().lower()
-        if not name:
-            return False
-        public_tokens = (
-            "city", "county", "department", "agency", "district",
-            "state", "public", "authority", "board", "university",
-        )
-        return any(tok in name for tok in public_tokens)
-
     p = case.get("plaintiff", {})
-    if not p.get("name"):
+    if not str(p.get("name") or "").strip():
         errors.append("plaintiff.name is required")
     if not p.get("street") and not p.get("city"):
         errors.append(
@@ -246,14 +234,40 @@ def validate_case(case):
         )
 
     claim = case.get("claim", {})
-    if not claim.get("amount"):
-        errors.append("claim.amount is required")
-    if not claim.get("reason"):
+    try:
+        _claim_amount(claim.get("amount"))
+    except ValueError as exc:
+        errors.append(str(exc))
+    if not str(claim.get("reason") or "").strip():
         errors.append("claim.reason is required")
-    if not claim.get("incident_date"):
-        errors.append("claim.incident_date is required (format: MM/DD/YYYY)")
+    incident_date = str(claim.get("incident_date") or "").strip()
+    date_started = str(claim.get("date_started") or "").strip()
+    date_through = str(claim.get("date_through") or "").strip()
+    if not incident_date and not (date_started and date_through):
+        errors.append("Enter an incident date or both dates of the incident range (MM/DD/YYYY)")
+    if bool(date_started) != bool(date_through):
+        errors.append("Enter both dates of the incident range")
+    if incident_date and (date_started or date_through):
+        errors.append("Enter either one incident date or an incident range, not both")
+    parsed_dates = {}
+    for label, value in (
+        ("incident date", incident_date),
+        ("incident range start", date_started),
+        ("incident range end", date_through),
+        ("government claim date", str(claim.get("govt_claim_filed_date") or "").strip()),
+    ):
+        if value:
+            try:
+                parsed_dates[label] = datetime.strptime(value, "%m/%d/%Y")
+            except ValueError:
+                errors.append(f"{label} must be a valid date in MM/DD/YYYY format")
+    if parsed_dates.get("incident range start") and parsed_dates.get("incident range end"):
+        if parsed_dates["incident range start"] > parsed_dates["incident range end"]:
+            errors.append("Incident range start must not be after the end")
     defendant = case.get("defendant") or {}
-    if _is_public_entity(defendant) and not claim.get("govt_claim_filed_date"):
+    if not str(defendant.get("name") or "").strip():
+        errors.append("defendant.name is required")
+    if claim.get("is_public_entity") is True and not str(claim.get("govt_claim_filed_date") or "").strip():
         errors.append(
             "claim.govt_claim_filed_date is required when suing a public entity"
         )
@@ -275,6 +289,46 @@ def validate_case(case):
         raise ValueError(
             "Case validation failed:\n" + "\n".join(f"  • {e}" for e in errors)
         )
+
+
+def _claim_amount(value) -> Decimal:
+    raw = str(value or "").strip().removeprefix("$")
+    if not re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?", raw):
+        raise ValueError("Claim amount must be a positive dollar amount")
+    try:
+        amount = Decimal(raw.replace(",", ""))
+    except InvalidOperation as exc:
+        raise ValueError("Claim amount must be a positive dollar amount") from exc
+    if amount <= 0:
+        raise ValueError("Claim amount must be a positive dollar amount")
+    return amount
+
+
+def sc100_review_warnings(case: dict) -> list[str]:
+    claim = case.get("claim") or {}
+    filing = case.get("filing") or {}
+    warnings = []
+    for label, answer in (
+        ("item 4 (demand for payment)", filing.get("demanded_payment")),
+        ("item 7 (attorney-client fee dispute)", claim.get("attorney_fee_dispute")),
+        ("item 8 (public entity)", claim.get("is_public_entity")),
+        ("item 9 (prior small claims)", filing.get("more_than_12_claims")),
+    ):
+        if answer is not True and answer is not False:
+            warnings.append(f"SC-100 {label} is unanswered; complete it before filing.")
+    if filing.get("demanded_payment") is False and not str(filing.get("demand_explanation") or "").strip():
+        warnings.append("SC-100 item 4 needs an explanation of why payment was not requested.")
+    if claim.get("sc100_section5_reason") not in {"a", "b", "c", "d", "e"}:
+        warnings.append("SC-100 item 5 (courthouse reason) is unanswered; complete it before filing.")
+    if claim.get("sc100_section5_reason") == "e" and not str(claim.get("sc100_section5_other") or "").strip():
+        warnings.append("SC-100 item 5(e) needs an explanation.")
+    if _claim_amount(claim.get("amount")) > Decimal("2500") and filing.get("confirm_large_claim_eligibility") is not True:
+        warnings.append("SC-100 item 10 is unanswered; review the filing-limit statement before completing it.")
+    if claim.get("attorney_fee_dispute") is True:
+        warnings.append("Review SC-100 item 7 and whether form SC-101 is required.")
+    if case.get("additional_defendants"):
+        warnings.append("Attach the generated SC-100A form(s) to SC-100 before filing.")
+    return warnings
 
 
 # ─────────────────────────────────────────────────────────────
@@ -369,8 +423,8 @@ def _write_pdf(template_path, output_path, values, field_appearances: dict[str, 
 
 
 def _case_name(case):
-    d = case.get("defendant", DEFENDANT_DEFAULTS["city_of_oakland"])
-    defendant_name = d.get("name", "City of Oakland")
+    d = case.get("defendant") or {}
+    defendant_name = d.get("name") or "Defendant"
     if case.get("additional_defendants"):
         defendant_name = f"{defendant_name}, et al."
     return f"{case['plaintiff']['name']} v. {defendant_name}"
@@ -389,8 +443,8 @@ def _ellipsize_middle(text: str, max_len: int) -> str:
 
 def _fw003_case_name(case: dict) -> str:
     plaintiff_name = str((case.get("plaintiff") or {}).get("name") or "Plaintiff").strip()
-    defendant = case.get("defendant") or DEFENDANT_DEFAULTS["city_of_oakland"]
-    defendant_name = str(defendant.get("name") or "City of Oakland").strip()
+    defendant = case.get("defendant") or {}
+    defendant_name = str(defendant.get("name") or "Defendant").strip()
     if case.get("additional_defendants"):
         defendant_name = f"{defendant_name}, et al."
 
@@ -400,11 +454,9 @@ def _fw003_case_name(case: dict) -> str:
 
 
 def _sc100_section5_fields(case: dict, meta: dict) -> dict:
-    """Build SC-100 page 3 section 5 fields (a-e), defaulting to option a."""
+    """Build SC-100 page 3 section 5 fields (a-e)."""
     claim = case.get("claim") or {}
-    selected = str(claim.get("sc100_section5_reason") or "a").strip().lower()
-    if selected not in {"a", "b", "c", "d", "e"}:
-        selected = "a"
+    selected = str(claim.get("sc100_section5_reason") or "").strip().lower()
 
     option_to_field = {
         "a": "SC-100[0].Page3[0].List5[0].Lia[0].Checkbox5cb[0]",
@@ -424,6 +476,59 @@ def _sc100_section5_fields(case: dict, meta: dict) -> dict:
     return values
 
 
+def _sc100_yes_no(meta: dict, field: str, answer) -> dict:
+    return {
+        f"{field}[0]": _checkbox_value(meta, f"{field}[0]", answer is True),
+        f"{field}[1]": _checkbox_value(meta, f"{field}[1]", answer is False),
+    }
+
+
+def _sc100_item3_attachment(claim: dict) -> bytes:
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+    from xml.sax.saxutils import escape
+
+    sections = [
+        ("Why the defendant owes money", str(claim.get("reason") or "").strip()),
+        ("Additional details", str(claim.get("reason_attachment") or "").strip()),
+        ("How the amount was calculated", str(claim.get("damages_calculation") or "").strip()),
+    ]
+    font = pdfmetrics.getFont("Helvetica")
+    for _, text in sections:
+        printable = text.replace("\r", "").replace("\n", "").replace("\t", " ")
+        if any(part.fontName != "Helvetica" for part, _ in pdfmetrics.unicode2T1(printable, [font])):
+            raise ValueError(
+                "The SC-100 attachment contains characters that cannot be rendered. "
+                "Replace the text with a short reference and upload a PDF containing the full text."
+            )
+    buffer = io.BytesIO()
+    styles = getSampleStyleSheet()
+    content = [Paragraph("SC-100, Item 3", styles["Title"]), Spacer(1, 12)]
+    for heading, text in sections:
+        if text:
+            content.append(Paragraph(heading, styles["Heading2"]))
+            text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+            content.append(Paragraph(escape(text).replace("\n", "<br/>"), styles["BodyText"]))
+            content.append(Spacer(1, 12))
+    SimpleDocTemplate(buffer).build(content)
+    if len(PdfReader(io.BytesIO(buffer.getvalue())).pages) > 1:
+        raise ValueError(
+            "The SC-100 Item 3 attachment exceeds one sheet. Shorten it or use an "
+            "appropriate continuation form and upload that PDF."
+        )
+    return buffer.getvalue()
+
+
+def _append_pdf(output_path: str, attachment: bytes) -> None:
+    writer = PdfWriter()
+    writer.append(PdfReader(io.BytesIO(Path(output_path).read_bytes())))
+    writer.append(PdfReader(io.BytesIO(attachment)))
+    output = io.BytesIO()
+    writer.write(output)
+    Path(output_path).write_bytes(output.getvalue())
+
+
 # ─────────────────────────────────────────────────────────────
 # SC-100  Plaintiff's Claim and ORDER to Go to Small Claims Court
 # ─────────────────────────────────────────────────────────────
@@ -431,10 +536,12 @@ def _sc100_section5_fields(case: dict, meta: dict) -> dict:
 def fill_sc100(case, template_path, output_path, field_meta_path):
     meta = load_field_meta(field_meta_path)
     contact = _plaintiff_contact(case)
-    d = case.get("defendant", DEFENDANT_DEFAULTS["city_of_oakland"])
+    d = case.get("defendant") or {}
     claim = case["claim"]
     filing = case.get("filing", {})
     generated_date = _forms_generated_date(case)
+    attachment = _sc100_item3_attachment(claim)
+    amount = _claim_amount(claim.get("amount"))
 
     values = {
         # Header
@@ -454,20 +561,25 @@ def fill_sc100(case, template_path, output_path, field_meta_path):
         }),
 
         # Defendant
-        "SC-100[0].Page2[0].List2[0].item2[0].DefendantName1[0]":    d.get("name", "City of Oakland"),
+        "SC-100[0].Page2[0].List2[0].item2[0].DefendantName1[0]":    d.get("name", ""),
         "SC-100[0].Page2[0].List2[0].item2[0].DefendantAddress1[0]": d.get("address", ""),
-        "SC-100[0].Page2[0].List2[0].item2[0].DefendantCity1[0]":    d.get("city", "Oakland"),
-        "SC-100[0].Page2[0].List2[0].item2[0].DefendantState1[0]":   d.get("state", "CA"),
-        "SC-100[0].Page2[0].List2[0].item2[0].DefendantZip1[0]":     d.get("zip", "94612"),
-        "SC-100[0].Page2[0].List2[0].item2[0].DefendantJob1[0]":     d.get("agent_name", "City Clerk"),
+        "SC-100[0].Page2[0].List2[0].item2[0].DefendantCity1[0]":    d.get("city", ""),
+        "SC-100[0].Page2[0].List2[0].item2[0].DefendantState1[0]":   d.get("state", ""),
+        "SC-100[0].Page2[0].List2[0].item2[0].DefendantZip1[0]":     d.get("zip", ""),
+        "SC-100[0].Page2[0].List2[0].item2[0].DefendantName2[0]":    d.get("agent_name", ""),
+        "SC-100[0].Page2[0].List2[0].item2[0].DefendantJob1[0]":     d.get("agent_title", ""),
         "SC-100[0].Page2[0].List2[0].item2[0].DefendantAddress2[0]": d.get("agent_address", ""),
-        "SC-100[0].Page2[0].List2[0].item2[0].DefendantCity2[0]":    d.get("agent_city", "Oakland"),
-        "SC-100[0].Page2[0].List2[0].item2[0].DefendantState2[0]":   d.get("agent_state", "CA"),
-        "SC-100[0].Page2[0].List2[0].item2[0].DefendantZip2[0]":     d.get("agent_zip", "94612"),
+        "SC-100[0].Page2[0].List2[0].item2[0].DefendantCity2[0]":    d.get("agent_city", ""),
+        "SC-100[0].Page2[0].List2[0].item2[0].DefendantState2[0]":   d.get("agent_state", ""),
+        "SC-100[0].Page2[0].List2[0].item2[0].DefendantZip2[0]":     d.get("agent_zip", ""),
+        "SC-100[0].Page2[0].List2[0].item2[0].Checkbox4[0]": _checkbox_value(
+            meta, "SC-100[0].Page2[0].List2[0].item2[0].Checkbox4[0]",
+            bool(case.get("additional_defendants")),
+        ),
 
         # Claim amount + reason
-        "SC-100[0].Page2[0].List3[0].PlaintiffClaimAmount1[0]": str(claim["amount"]),
-        "SC-100[0].Page2[0].List3[0].Lia[0].FillField2[0]":    claim["reason"],
+        "SC-100[0].Page2[0].List3[0].PlaintiffClaimAmount1[0]": str(amount),
+        "SC-100[0].Page2[0].List3[0].Lia[0].FillField2[0]": "See attached SC-100, Item 3.",
 
         # When did this happen
         "SC-100[0].Page3[0].List3[0].Lib[0].Date1[0]": claim.get("incident_date", ""),
@@ -475,55 +587,48 @@ def fill_sc100(case, template_path, output_path, field_meta_path):
         "SC-100[0].Page3[0].List3[0].Lib[0].Date3[0]": claim.get("date_through", ""),
 
         # How damages calculated
-        "SC-100[0].Page3[0].List3[0].Lic[0].FillField1[0]": claim.get("damages_calculation", ""),
+        "SC-100[0].Page3[0].List3[0].Lic[0].FillField1[0]": (
+            "See attached SC-100, Item 3." if claim.get("damages_calculation") else ""
+        ),
+        "SC-100[0].Page3[0].List3[0].Checkbox1[0]": _checkbox_value(
+            meta, "SC-100[0].Page3[0].List3[0].Checkbox1[0]", True
+        ),
 
         # Have you asked defendant to pay?
-        "SC-100[0].Page3[0].List4[0].Item4[0].Checkbox50[0]": _checkbox_value(meta,
-            "SC-100[0].Page3[0].List4[0].Item4[0].Checkbox50[0]",
-            filing.get("demanded_payment", True),
+        **_sc100_yes_no(
+            meta, "SC-100[0].Page3[0].List4[0].Item4[0].Checkbox50",
+            filing.get("demanded_payment"),
         ),
-        "SC-100[0].Page3[0].List4[0].Item4[0].Checkbox50[1]": _checkbox_value(meta,
-            "SC-100[0].Page3[0].List4[0].Item4[0].Checkbox50[1]",
-            not filing.get("demanded_payment", True),
-        ),
+        "SC-100[0].Page3[0].List4[0].Item4[0].FillField2[0]": filing.get("demand_explanation", ""),
 
         # Section 5 — why this lawsuit is being filed
         **_sc100_section5_fields(case, meta),
 
-        # Section 6 zip — default to first defendant zip
+        # Section 6 zip
         "SC-100[0].Page3[0].List6[0].item6[0].ZipCode1[0]": _venue_zip(case),
 
-        # Attorney-client fee dispute? No
-        "SC-100[0].Page3[0].List7[0].item7[0].Checkbox60[0]": _checkbox_value(meta,
-            "SC-100[0].Page3[0].List7[0].item7[0].Checkbox60[0]", False
-        ),
-        "SC-100[0].Page3[0].List7[0].item7[0].Checkbox60[1]": _checkbox_value(meta,
-            "SC-100[0].Page3[0].List7[0].item7[0].Checkbox60[1]", True
+        **_sc100_yes_no(
+            meta, "SC-100[0].Page3[0].List7[0].item7[0].Checkbox60",
+            claim.get("attorney_fee_dispute"),
         ),
 
-        # Suing a public entity? Yes + claim date
-        "SC-100[0].Page3[0].List8[0].item8[0].Checkbox61[0]": _checkbox_value(meta,
-            "SC-100[0].Page3[0].List8[0].item8[0].Checkbox61[0]", True
+        **_sc100_yes_no(
+            meta, "SC-100[0].Page3[0].List8[0].item8[0].Checkbox61",
+            claim.get("is_public_entity"),
         ),
-        "SC-100[0].Page3[0].List8[0].item8[0].Checkbox61[1]": _checkbox_value(meta,
-            "SC-100[0].Page3[0].List8[0].item8[0].Checkbox61[1]", False
-        ),
-        "SC-100[0].Page3[0].List8[0].item8[0].Date4[0]": claim.get("govt_claim_filed_date", ""),
-
-        # Filed more than 12 claims this year? No
-        "SC-100[0].Page4[0].List9[0].Item9[0].Checkbox62[0]": _checkbox_value(meta,
-            "SC-100[0].Page4[0].List9[0].Item9[0].Checkbox62[0]", False
-        ),
-        "SC-100[0].Page4[0].List9[0].Item9[0].Checkbox62[1]": _checkbox_value(meta,
-            "SC-100[0].Page4[0].List9[0].Item9[0].Checkbox62[1]", True
+        "SC-100[0].Page3[0].List8[0].item8[0].Date4[0]": (
+            claim.get("govt_claim_filed_date", "") if claim.get("is_public_entity") is True else ""
         ),
 
-        # Claim for more than $2,500? Yes
-        "SC-100[0].Page4[0].List10[0].li10[0].Checkbox63[0]": _checkbox_value(meta,
-            "SC-100[0].Page4[0].List10[0].li10[0].Checkbox63[0]", True
+        **_sc100_yes_no(
+            meta, "SC-100[0].Page4[0].List9[0].Item9[0].Checkbox62",
+            filing.get("more_than_12_claims"),
         ),
-        "SC-100[0].Page4[0].List10[0].li10[0].Checkbox63[1]": _checkbox_value(meta,
-            "SC-100[0].Page4[0].List10[0].li10[0].Checkbox63[1]", False
+
+        **_sc100_yes_no(
+            meta, "SC-100[0].Page4[0].List10[0].li10[0].Checkbox63",
+            False if amount <= Decimal("2500")
+            else (True if filing.get("confirm_large_claim_eligibility") is True else None),
         ),
 
         # Signature
@@ -542,6 +647,7 @@ def fill_sc100(case, template_path, output_path, field_meta_path):
     }
 
     _write_pdf(template_path, output_path, values)
+    _append_pdf(output_path, attachment)
     _safe_print(f"  ✓ SC-100  → {output_path}")
 
 
@@ -892,26 +998,6 @@ def has_postponement(case: dict) -> bool:
 # SC-107  Small Claims Subpoena and Declaration
 # ─────────────────────────────────────────────────────────────
 
-_SC107_DEFAULT_GOOD_CAUSE = (
-    "The records requested are in the exclusive possession and control of the "
-    "subpoenaed agency and cannot be obtained by any other means. The records "
-    "are necessary to prepare for trial because they document the sweep at "
-    "issue, the officers and employees who carried it out, the property that "
-    "was seized or destroyed, and the policies under which the sweep was "
-    "conducted."
-)
-
-_SC107_DEFAULT_MATERIALITY = (
-    "This case concerns the seizure and destruction of plaintiff's personal "
-    "property during an encampment sweep. The records requested show what "
-    "happened during the sweep, who ordered and carried it out, what property "
-    "was taken, whether the defendant followed its own policies and the "
-    "requirements of due process, and the value and disposition of the "
-    "property. Each category of records bears directly on the defendant's "
-    "liability and on plaintiff's damages."
-)
-
-
 def _render_sc107_attachment_pages(case, output_path):
     """Render Attachment 2a, 3, and 4 pages for the SC-107 via reportlab."""
     from reportlab.lib.pagesizes import letter
@@ -921,8 +1007,10 @@ def _render_sc107_attachment_pages(case, output_path):
 
     sub = case.get("subpoena", {}) or {}
     requests = [r for r in sub.get("requests", []) if r]
-    good_cause = (sub.get("good_cause") or "").strip() or _SC107_DEFAULT_GOOD_CAUSE
-    materiality = (sub.get("materiality") or "").strip() or _SC107_DEFAULT_MATERIALITY
+    good_cause = (sub.get("good_cause") or "").strip()
+    materiality = (sub.get("materiality") or "").strip()
+    if not good_cause or not materiality:
+        raise ValueError("Explain good cause and why the requested records are material to this case.")
 
     c = Canvas(output_path, pagesize=letter)
     width, height = letter

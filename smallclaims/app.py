@@ -32,8 +32,7 @@ sys.path.insert(0, str(HERE))
 from fill_forms import (
     fill_sc100, fill_fw001, fill_fw003, fill_sc112a, fill_sc150,
     fill_sc105, fill_sc107, fill_sc109, fill_sc100a_for_party,
-    validate_case, has_postponement, DEFENDANT_DEFAULTS,
-    _SC107_DEFAULT_GOOD_CAUSE, _SC107_DEFAULT_MATERIALITY,
+    validate_case, sc100_review_warnings, has_postponement, DEFENDANT_DEFAULTS,
     _case_name as _shared_case_name,
 )
 from courts import ALL_COUNTIES, courthouses_for_county, court_info_string
@@ -97,7 +96,6 @@ _TPL = HERE / "templates"
 _ADMIN_COOKIE_NAME = "bhu_admin_session"
 _ADMIN_COOKIE_DAYS = 30
 _CLAIMANT_COOKIE_NAME = "bhu_claimant_case"
-_SUMMARY_WORD_LIMIT = 200
 if st.session_state.pop("bhu_clear_on_signout", False):
     st.session_state.clear()
 _cookie_manager = CookieManager(key="bhu_admin_cookie")
@@ -114,41 +112,14 @@ def _normalize_plain_language(text: str) -> str:
 
 
 def _ai_cleanup_summary(text: str) -> str:
-    """Local copy-edit pass: grammar, spacing, capitalization, punctuation."""
-    raw = re.sub(r"\s+", " ", str(text or "")).strip()
-    if not raw:
-        return ""
-
-    # Normalize punctuation spacing and sentence casing without changing facts.
-    raw = re.sub(r"\s+([,.;:!?])", r"\1", raw)
-    raw = re.sub(r"([,.;:!?])(\S)", r"\1 \2", raw)
-    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", raw) if p.strip()]
-    if not parts:
-        parts = [raw]
-    cleaned = [_normalize_plain_language(p) for p in parts]
-    out = " ".join(cleaned).strip()
-
-    # Remove accidental duplicate punctuation from pasted text.
-    out = re.sub(r"([.!?]){2,}", r"\1", out)
-    return out
-
-
-def _split_summary_attachment(text: str, limit: int = _SUMMARY_WORD_LIMIT) -> tuple[str, str]:
-    words = re.findall(r"\S+", str(text or ""))
-    if len(words) <= limit:
-        return str(text or "").strip(), ""
-    summary = " ".join(words[:limit]).strip()
-    attachment = " ".join(words[limit:]).strip()
-    return summary, attachment
+    """Normalize whitespace and punctuation without changing values in the text."""
+    return _normalize_plain_language(str(text or ""))
 
 
 def _cleanup_manual_claim_reason() -> None:
     cleaned_summary = _ai_cleanup_summary(st.session_state.get("manual_claim_reason", ""))
     if cleaned_summary:
-        summary, attachment = _split_summary_attachment(cleaned_summary)
-        st.session_state["manual_claim_reason"] = summary
-        if attachment and not str(st.session_state.get("manual_claim_attachment", "")).strip():
-            st.session_state["manual_claim_attachment"] = attachment
+        st.session_state["manual_claim_reason"] = cleaned_summary
         st.session_state["manual_claim_reason_notice"] = "cleaned"
     else:
         st.session_state["manual_claim_reason_notice"] = "empty"
@@ -269,7 +240,7 @@ def _generate_pdfs(case: dict) -> tuple[dict, list[str]]:
     """
     validate_case(case)
     result = {}
-    warnings: list[str] = []
+    warnings: list[str] = sc100_review_warnings(case)
 
     def _attempt(label: str, build_fn, output_path: Path, *, optional: bool = False) -> None:
         try:
@@ -342,10 +313,12 @@ def _generate_pdfs(case: dict) -> tuple[dict, list[str]]:
             # plus Attachment 2a / 3 / 4 pages (only if subpoena info present)
             _sub = case.get("subpoena", {}) or {}
             if any(r for r in (_sub.get("requests") or []) if r) or (_sub.get("to") or "").strip():
-                try:
-                    result["SC-107"] = (_TPL / "sc107.pdf").read_bytes()
-                except Exception as exc:
-                    warnings.append(f"SC-107 failed: {exc}")
+                _attempt(
+                    "SC-107",
+                    lambda: fill_sc107(case, str(_TPL / "sc107.pdf"), str(tmp / "sc107.pdf")),
+                    tmp / "sc107.pdf",
+                    optional=True,
+                )
 
             # SC-100A: generate one form per additional defendant (if present)
             for i, ad in enumerate(case.get('additional_defendants', []) or [] , start=1):
@@ -928,18 +901,19 @@ def intake_row_to_case(row: pd.Series, defaults: dict) -> dict:
             "phone":  phone,
             "email":  g("email"),
         },
-        "defendant": defaults.get("defendant") or DEFENDANT_DEFAULTS["city_of_oakland"],
+        "defendant": defaults.get("defendant") or {},
         "claim": {
             "amount":                defaults.get("claim_amount", "10000"),
             "reason":                reason,
             "incident_date":         inc_date,
             "damages_calculation":   damages,
             "govt_claim_filed_date": defaults.get("govt_claim_filed_date", ""),
+            "is_public_entity":      defaults.get("is_public_entity"),
             "items":                 [],
         },
         "filing": {
             "filing_date":      defaults.get("filing_date", ""),
-            "demanded_payment": True,
+            "demanded_payment": None,
         },
         "fee_waiver": {
             "basis":                  defaults.get("fw_basis", "5c"),
@@ -977,6 +951,16 @@ def template_row_to_case(row: pd.Series) -> dict:
             return default
         return str(v).strip().upper() in ("TRUE", "YES", "1", "Y")
 
+    def optional_bool(col):
+        value = s(col).upper()
+        if not value:
+            return None
+        if value in ("TRUE", "YES", "1", "Y"):
+            return True
+        if value in ("FALSE", "NO", "0", "N"):
+            return False
+        raise ValueError(f"{col} must be TRUE or FALSE")
+
     items = []
     for i in range(1, 7):
         desc = s(f"item_{i}_desc")
@@ -995,18 +979,33 @@ def template_row_to_case(row: pd.Series) -> dict:
             "phone":  s("plaintiff_phone"),
             "email":  s("plaintiff_email"),
         },
-        "defendant": DEFENDANT_DEFAULTS["city_of_oakland"],  # template format always uses spreadsheet data
+        "defendant": {
+            "name": s("defendant_name"),
+            "address": s("defendant_address"),
+            "city": s("defendant_city"),
+            "state": s("defendant_state"),
+            "zip": s("defendant_zip"),
+            "agent_name": s("defendant_agent_name"),
+            "agent_title": s("defendant_agent_title"),
+            "agent_address": s("defendant_agent_address"),
+            "agent_city": s("defendant_agent_city"),
+            "agent_state": s("defendant_agent_state"),
+            "agent_zip": s("defendant_agent_zip"),
+        },
         "claim": {
             "amount":                s("claim_amount"),
             "reason":                reason,
             "incident_date":         s("incident_date"),
-            "damages_calculation":   s("damages_calculation") or reason,
+            "damages_calculation":   s("damages_calculation"),
             "govt_claim_filed_date": s("govt_claim_filed_date"),
+            "is_public_entity":      optional_bool("is_public_entity"),
             "items":                 items,
         },
         "filing": {
             "filing_date":      s("filing_date"),
-            "demanded_payment": b("demanded_payment", True),
+            "demanded_payment": optional_bool("demanded_payment"),
+            "more_than_12_claims": optional_bool("more_than_12_claims"),
+            "confirm_large_claim_eligibility": optional_bool("confirm_large_claim_eligibility"),
         },
         "fee_waiver": {
             "basis":                  s("fee_waiver_basis", "5c"),
@@ -1134,6 +1133,13 @@ def _load_case_records() -> list:
 
 _CUSTOM_DEFENDANT = "✏️ No prefill — enter any defendant (person, county, unincorporated area…)"
 
+_SC100_VENUE_OPTIONS = {
+    "a": "a — Defendant's location, property damage, injury, or contract location",
+    "b": "b — Buyer or lessee's location for personal or household goods, services, or loans",
+    "c": "c — Buyer's location for a retail installment contract",
+    "d": "d — Buyer or vehicle location for a vehicle finance sale",
+    "e": "e — Other",
+}
 _ITEMS_EDITOR_COLUMNS = ["Description", "Value ($)", "Condition"]
 
 
@@ -1184,7 +1190,11 @@ def _resume_case_defaults(case: dict) -> dict:
     declaration = case.get("declaration") or {}
     court = case.get("court") or {}
     incident_date = str(claim.get("incident_date") or "").strip()
-    if " – " in incident_date:
+    if claim.get("date_started") or claim.get("date_through"):
+        date_start = str(claim.get("date_started") or "")
+        date_end = str(claim.get("date_through") or "")
+        date_range = True
+    elif " – " in incident_date:
         date_start, date_end = [part.strip() for part in incident_date.split(" – ", 1)]
         date_range = True
     elif " - " in incident_date:
@@ -1221,6 +1231,17 @@ def _resume_case_defaults(case: dict) -> dict:
         "manual_claim_amount": claim.get("amount", ""),
         "manual_involved_employees": claim.get("employees", ""),
         "manual_claim_reason": claim.get("reason", ""),
+        "manual_claim_attachment": claim.get("reason_attachment", ""),
+        "manual_venue_zip": claim.get("venue_zip", ""),
+        "manual_sc100_section5_reason": _SC100_VENUE_OPTIONS.get(claim.get("sc100_section5_reason")),
+        "manual_sc100_section5_other": claim.get("sc100_section5_other", ""),
+        "manual_damages_calculation": claim.get("damages_calculation", ""),
+        "manual_gov_claim_needed": {True: "Yes", False: "No"}.get(claim.get("is_public_entity")),
+        "manual_demanded_payment": {True: "Yes", False: "No"}.get(filing.get("demanded_payment")),
+        "manual_demand_explanation": filing.get("demand_explanation", ""),
+        "manual_fee_dispute": {True: "Yes", False: "No"}.get(claim.get("attorney_fee_dispute")),
+        "manual_more_than_12_claims": {True: "Yes", False: "No"}.get(filing.get("more_than_12_claims")),
+        "manual_confirm_large_claim": bool(filing.get("confirm_large_claim_eligibility")),
         "manual_items_editor_data": pd.DataFrame(item_rows),
         "manual_items_editor_base": pd.DataFrame(item_rows),
         "manual_filing_date": filing.get("filing_date", ""),
@@ -2302,7 +2323,7 @@ with tab_manual:
         )
 
     claim_reason = st.text_area(
-        "Summary of what happened (first 200 words go on the main form)",
+        "Summary of what happened",
         placeholder=(
             "On [date], the City of Oakland DPW conducted an encampment sweep "
             "at [location] and destroyed Plaintiff's personal property…"
@@ -2319,18 +2340,13 @@ with tab_manual:
     if _notice == "empty":
         st.info("Enter a brief summary first, then use Clean Up Summary.")
 
-    _summary_for_forms, _summary_overflow = _split_summary_attachment(claim_reason)
-    _word_count = len(re.findall(r"\S+", claim_reason or ""))
-    st.caption(f"Summary word count: {_word_count} (first {_SUMMARY_WORD_LIMIT} words used on main form)")
-    if _summary_overflow:
-        st.warning("Summary is over 200 words. The overflow is stored in a separate attachment field below.")
-        if not str(st.session_state.get("manual_claim_attachment", "")).strip():
-            st.session_state["manual_claim_attachment"] = _summary_overflow
+    _summary_for_forms = claim_reason.strip()
+    st.caption("The full summary and damages calculation will be attached to SC-100 as Item 3.")
     claim_attachment = st.text_area(
-        "Summary Attachment (used when summary exceeds 200 words)",
+        "Additional details (optional)",
         key="manual_claim_attachment",
         height=140,
-        placeholder="Extra detail beyond the first 200 words goes here.",
+        placeholder="Add any other details about what happened.",
     )
     sc100_upload = st.file_uploader(
         "Upload a PDF to attach behind SC-100",
@@ -2419,10 +2435,9 @@ with tab_manual:
             "claimant_email":    email.strip(),
             "incident_date":     incident_date.strip(),
             "incident_location": incident_location.strip(),
-            "description":       (
-                _summary_for_forms.strip()
-                + (" See attached summary." if str(claim_attachment).strip() else "")
-            ).strip(),
+            "description":       "\n\n".join(
+                part for part in [_summary_for_forms, str(claim_attachment or "").strip()] if part
+            ),
             "employees":         involved_employees.strip(),
             "amount":            claim_amount.strip(),
             "items":             _items_from_editor(),
@@ -2430,14 +2445,12 @@ with tab_manual:
 
     st.markdown("**Before Option A:**")
     _gov_claim_needed = st.radio(
-        "Are you suing the government and required to file a claim under the California Tort Claims Act?",
-        [
-            "Yes — I am suing a city/county/public agency and need to file a government claim.",
-            "No — I am not suing a government entity.",
-        ],
+        "Are you suing a public entity?",
+        ["Yes", "No"],
+        index=None,
         key="manual_gov_claim_needed",
     )
-    if _gov_claim_needed.startswith("No"):
+    if _gov_claim_needed == "No":
         st.info("You can skip Option A and Option B and move to Step 3 — Fill and File Lawsuit.")
 
     # ── Option A: your jurisdiction's own claim form (PDF upload) ──────
@@ -2601,33 +2614,53 @@ with tab_manual:
     )
     damages_calc = st.text_area(
         "How Damages Are Calculated",
-        placeholder=(
-            "Itemize property value + emotional distress. "
-            "Leave blank to auto-fill from description above."
-        ),
+        placeholder="Explain how you calculated the amount claimed.",
         height=80,
+        key="manual_damages_calculation",
     )
 
     st.subheader("SC-100 Section 5 (Why this lawsuit is filed)")
     sc100_section5_reason = st.radio(
         "Choose the reason for filing",
-        [
-            "a — Defendant lives or does business where filed",
-            "b — Plaintiff's property was damaged where filed",
-            "c — Plaintiff was injured where filed",
-            "d — Contract was made/performed/broken where filed",
-            "e — Other",
-        ],
+        list(_SC100_VENUE_OPTIONS.values()),
+        index=None,
         key="manual_sc100_section5_reason",
         horizontal=False,
     )
     sc100_section5_other = ""
-    if sc100_section5_reason.startswith("e"):
+    if sc100_section5_reason and sc100_section5_reason.startswith("e"):
         sc100_section5_other = st.text_input(
             "Section 5(e) details",
             key="manual_sc100_section5_other",
             placeholder="Enter the other reason shown on section 5(e).",
         )
+    venue_zip = st.text_input("ZIP code of the location selected above (if known)", key="manual_venue_zip")
+
+    st.subheader("Questions on SC-100")
+    st.caption("Unanswered questions will be left blank for you to complete before filing.")
+    demanded_payment = st.radio(
+        "Have you asked the defendant to pay?", ["Yes", "No"], index=None,
+        key="manual_demanded_payment", horizontal=True,
+    )
+    demand_explanation = ""
+    if demanded_payment == "No":
+        demand_explanation = st.text_area(
+            "Why haven't you asked?", key="manual_demand_explanation",
+        )
+    attorney_fee_dispute = st.radio(
+        "Is this an attorney-client fee dispute?", ["Yes", "No"], index=None,
+        key="manual_fee_dispute", horizontal=True,
+    )
+    more_than_12_claims = st.radio(
+        "Have you filed more than 12 other small claims in California in the last 12 months?",
+        ["Yes", "No"], index=None, key="manual_more_than_12_claims", horizontal=True,
+    )
+    confirm_large_claim = st.checkbox(
+        "For claims over $2,500: I have not filed more than two such claims in California "
+        "this calendar year, and I understand the filing limit.",
+        key="manual_confirm_large_claim",
+        help="Review the statement on SC-100, item 10 before checking this box.",
+    )
 
     # ── Fee Waiver ─────────────────────────────────────────────────────
     st.divider()
@@ -2760,16 +2793,24 @@ with tab_manual:
                 "amount":                claim_amount.strip(),
                 "reason":                _summary_for_forms.strip(),
                 "reason_attachment":     str(claim_attachment or "").strip(),
-                "incident_date":         incident_date.strip(),
-                "damages_calculation":   damages_calc.strip() or _summary_for_forms.strip(),
+                "incident_date":         "" if _date_range else incident_date.strip(),
+                "date_started":          _date_start.strip() if _date_range else "",
+                "date_through":          _date_end.strip() if _date_range else "",
+                "damages_calculation":   damages_calc.strip(),
                 "govt_claim_filed_date": govt_claim_date.strip(),
-                "sc100_section5_reason": sc100_section5_reason.split(" — ")[0].strip().lower(),
+                "is_public_entity":      {"Yes": True, "No": False}.get(_gov_claim_needed),
+                "attorney_fee_dispute":  {"Yes": True, "No": False}.get(attorney_fee_dispute),
+                "sc100_section5_reason": (sc100_section5_reason or "").split(" — ")[0].strip().lower(),
                 "sc100_section5_other":  sc100_section5_other.strip(),
+                "venue_zip":             venue_zip.strip(),
                 "items":                 _items_from_editor(),
             },
             "filing": {
                 "filing_date":      "",
-                "demanded_payment": True,
+                "demanded_payment": {"Yes": True, "No": False}.get(demanded_payment),
+                "demand_explanation": demand_explanation.strip(),
+                "more_than_12_claims": {"Yes": True, "No": False}.get(more_than_12_claims),
+                "confirm_large_claim_eligibility": confirm_large_claim,
             },
             "fee_waiver": {
                 "basis":                  basis_code,
@@ -2800,7 +2841,7 @@ with tab_manual:
                 "service_location": st.session_state.get("sub_recipient_service", "").strip(),
                 "requests": (
                     [r for _i, r in enumerate(_DEFAULT_SUBPOENA_REQUESTS)
-                     if st.session_state.get(f"sub_req_{_i}", True)]
+                     if st.session_state.get(f"sub_req_{_i}", False)]
                     + [line.strip()
                        for line in st.session_state.get("sub_extra_requests", "").splitlines()
                        if line.strip()]
@@ -2825,6 +2866,8 @@ with tab_manual:
         manual_case["claim"]["amount"],
         manual_case["claim"]["reason"],
         manual_case["claim"]["incident_date"],
+        manual_case["claim"]["date_started"],
+        manual_case["claim"]["date_through"],
         manual_case["claim"]["govt_claim_filed_date"],
         manual_case["declaration"]["content"],
         manual_case["defendant"].get("name", ""),
@@ -2891,8 +2934,8 @@ with tab_manual:
         )
         if st.session_state.get("manual_generated_warnings"):
             st.warning(
-                "Some optional forms could not be generated:\n- "
-                + "\n- ".join((st.session_state.get("manual_generated_warnings") or [])[:8])
+                "Review before filing:\n- "
+                + "\n- ".join(st.session_state.get("manual_generated_warnings") or [])
             )
         st.download_button(
             "💾  Save Case Data (JSON)",
@@ -3046,7 +3089,7 @@ with tab_manual:
         )
         subpoena_checks = {}
         for _i_req, req in enumerate(_default_requests):
-            subpoena_checks[req] = st.checkbox(req, value=True, key=f"sub_req_{_i_req}")
+            subpoena_checks[req] = st.checkbox(req, value=False, key=f"sub_req_{_i_req}")
         sub_extra = st.text_area(
             "Any additional documents to request (one per line)",
             key="sub_extra_requests",
@@ -3056,18 +3099,18 @@ with tab_manual:
 
         st.markdown("**Why the court should order production**")
         st.caption(
-            "These go on Attachment 3 and Attachment 4. Defaults are written "
-            "for encampment sweep cases — edit them to fit your case."
+            "Explain the reasons for this particular case. These statements "
+            "go on Attachment 3 and Attachment 4."
         )
         sub_good_cause = st.text_area(
             "Good cause for producing these records (Attachment 3)",
-            value=_SC107_DEFAULT_GOOD_CAUSE,
+            placeholder="Explain why these records are needed.",
             key="sub_good_cause",
             height=110,
         )
         sub_materiality = st.text_area(
             "Why these records are material to your case (Attachment 4)",
-            value=_SC107_DEFAULT_MATERIALITY,
+            placeholder="Explain how these records relate to your case.",
             key="sub_materiality",
             height=110,
         )
@@ -3408,7 +3451,8 @@ with tab_sheet:
             "**Oakland intake format** (columns: Name, Address, Phone Number, "
             "Location of Injury, Date of Injury) is auto-detected from your Google Sheet. "
             "You'll set claim amount, filing dates, and fee waiver defaults that apply to "
-            "every client in the batch."
+            "every client in the batch. For the full template, enter defendant_name for "
+            "each client; older spreadsheets need this column added."
         )
     with c_tmpl:
         st.download_button(
@@ -3518,9 +3562,13 @@ with tab_sheet:
                 b_govt_claim_date  = st.text_input("Govt Claim Filed with City Clerk *",
                                                     placeholder="MM/DD/YYYY",
                                                     help="Date the government tort claim was filed.")
-                b_claim_amount     = st.text_input("Claim Amount ($) per client", value="10000",
+                b_claim_amount     = st.text_input("Claim Amount ($) per client",
                                                     help="Max $12,500 for individuals.")
             with d2:
+                b_public_entity = st.radio(
+                    "Is the defendant a public entity for every client?",
+                    ["Yes", "No"], index=None, horizontal=True,
+                )
                 b_fw_basis = st.radio(
                     "Fee Waiver Basis",
                     ["5c — Cannot afford fees", "5a — Public benefits", "5b — Income threshold"],
@@ -3565,12 +3613,12 @@ with tab_sheet:
             )
 
         if run_batch:
-            _batch_defendant = batch_def if (batch_def or {}).get("name") else DEFENDANT_DEFAULTS["city_of_oakland"]
             defaults = {
                 "court":                 batch_court,
-                "defendant":             _batch_defendant,
+                "defendant":             batch_def,
                 "filing_date":           b_filing_date.strip(),
                 "govt_claim_filed_date": b_govt_claim_date.strip(),
+                "is_public_entity":      {"Yes": True, "No": False}.get(b_public_entity),
                 "claim_amount":          b_claim_amount.strip(),
                 "fw_basis":              b_fw_basis.split(" — ")[0].strip(),
                 "receives_medi_cal":     b_recv_medi_cal,
